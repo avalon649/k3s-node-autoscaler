@@ -1,0 +1,161 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pressure-detector-script
+  namespace: k3s-autoscaler
+data:
+  detector.py: |
+    #!/usr/bin/env python3
+    """
+    K3s Pressure Detector
+    Uses in-cluster ServiceAccount — no kubeconfig required.
+    Sends webhook to n8n when scale_up or scale_down conditions are met.
+    Separate cooldown per action to prevent flapping.
+    """
+    import os
+    import ssl
+    import time
+    import json
+    import logging
+    import urllib.request
+    import urllib.error
+    from pathlib import Path
+    from datetime import datetime, timezone
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    log = logging.getLogger("pressure-detector")
+
+    SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    SA_CA_PATH    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    KUBE_API_HOST = os.environ.get("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+    KUBE_API_PORT = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+    API_BASE      = f"https://{KUBE_API_HOST}:{KUBE_API_PORT}"
+
+    N8N_WEBHOOK_URL         = os.environ["N8N_WEBHOOK_URL"]
+    SCALE_UP_PENDING_THRESH = int(os.environ.get("SCALE_UP_PENDING_THRESHOLD", "2"))
+    SCALE_DOWN_CPU_THRESH   = int(os.environ.get("SCALE_DOWN_CPU_THRESHOLD", "20"))
+    MIN_AGENT_NODES         = int(os.environ.get("MIN_AGENT_NODES", "0"))
+    MAX_AGENT_NODES         = int(os.environ.get("MAX_AGENT_NODES", "4"))
+    CHECK_INTERVAL          = int(os.environ.get("CHECK_INTERVAL_SECONDS", "60"))
+    COOLDOWN_SECS           = int(os.environ.get("COOLDOWN_SECONDS", "300"))
+    NODE_MIN_AGE_SECS       = int(os.environ.get("NODE_MIN_AGE_SECONDS", "600"))
+
+    last_action_time: dict = {}
+
+    def _token() -> str:
+        return Path(SA_TOKEN_PATH).read_text().strip()
+
+    def _kube_get(path: str) -> dict:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(SA_CA_PATH)
+        req = urllib.request.Request(
+            f"{API_BASE}{path}",
+            headers={"Authorization": f"Bearer {_token()}"}
+        )
+        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+            return json.loads(resp.read())
+
+    def get_pending_pods() -> int:
+        data = _kube_get("/api/v1/pods?fieldSelector=status.phase%3DPending")
+        return len([p for p in data.get("items", []) if not p.get("spec", {}).get("nodeName")])
+
+    def get_agent_nodes() -> list:
+        data = _kube_get("/api/v1/nodes?labelSelector=%21node-role.kubernetes.io%2Fcontrol-plane")
+        return [n for n in data.get("items", []) if not n.get("metadata", {}).get("deletionTimestamp")]
+
+    def get_node_cpu_percent(node_name: str):
+        try:
+            metrics    = _kube_get(f"/apis/metrics.k8s.io/v1beta1/nodes/{node_name}")
+            usage_nano = int(metrics["usage"]["cpu"].rstrip("n"))
+            node_data  = _kube_get(f"/api/v1/nodes/{node_name}")
+            alloc      = node_data["status"]["allocatable"]["cpu"]
+            alloc_nano = int(alloc.rstrip("m")) * 1_000_000 if alloc.endswith("m") else int(alloc) * 1_000_000_000
+            return int((usage_nano / alloc_nano) * 100)
+        except Exception as exc:
+            log.warning("Could not get CPU for %s: %s", node_name, exc)
+            return None
+
+    def get_node_age_seconds(node: dict) -> float:
+        created_str = node["metadata"]["creationTimestamp"]
+        created = datetime.fromisoformat(created_str.replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - created).total_seconds()
+
+    def in_cooldown(action: str) -> bool:
+        last = last_action_time.get(action)
+        if last is None:
+            return False
+        elapsed = (datetime.now(timezone.utc) - last).total_seconds()
+        if elapsed < COOLDOWN_SECS:
+            log.info("Cooldown active for %s: %ds remaining", action, int(COOLDOWN_SECS - elapsed))
+            return True
+        return False
+
+    def fire_webhook(action: str, pending_pods: int, node_count: int, target_node: str = "") -> bool:
+        payload = json.dumps({
+            "action": action,
+            "pending_pods": pending_pods,
+            "node_count": node_count,
+            "target_node": target_node,
+        }).encode()
+        req = urllib.request.Request(
+            N8N_WEBHOOK_URL,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                log.info("Webhook fired: action=%s status=%s", action, resp.status)
+                last_action_time[action] = datetime.now(timezone.utc)
+                return True
+        except urllib.error.URLError as exc:
+            log.error("Webhook failed: %s", exc)
+            return False
+
+    def main():
+        log.info("Pressure detector starting. API=%s Webhook=%s", API_BASE, N8N_WEBHOOK_URL)
+        log.info("Config: scale_up_thresh=%d scale_down_cpu=%d%% min=%d max=%d interval=%ds cooldown=%ds node_min_age=%ds",
+                 SCALE_UP_PENDING_THRESH, SCALE_DOWN_CPU_THRESH, MIN_AGENT_NODES,
+                 MAX_AGENT_NODES, CHECK_INTERVAL, COOLDOWN_SECS, NODE_MIN_AGE_SECS)
+        while True:
+            try:
+                pending    = get_pending_pods()
+                nodes      = get_agent_nodes()
+                node_count = len(nodes)
+                log.info("Pending pods: %d | Agent nodes: %d", pending, node_count)
+
+                if pending >= SCALE_UP_PENDING_THRESH:
+                    if node_count >= MAX_AGENT_NODES:
+                        log.info("Scale up desired but already at MAX (%d)", MAX_AGENT_NODES)
+                    elif not in_cooldown("scale_up"):
+                        log.info("Triggering scale_up (pending=%d)", pending)
+                        fire_webhook("scale_up", pending, node_count)
+
+                elif node_count > MIN_AGENT_NODES and pending == 0:
+                    if not in_cooldown("scale_down"):
+                        candidate, lowest_cpu = None, 101
+                        for node in nodes:
+                            name = node["metadata"]["name"]
+                            vmid = node["metadata"].get("annotations", {}).get("proxmox-vmid")
+                            if not vmid:
+                                continue
+                            age = get_node_age_seconds(node)
+                            if age < NODE_MIN_AGE_SECS:
+                                log.info("Scale down: skipping %s (age=%ds < min_age=%ds)", name, int(age), NODE_MIN_AGE_SECS)
+                                continue
+                            cpu = get_node_cpu_percent(name)
+                            if cpu is not None and cpu < SCALE_DOWN_CPU_THRESH and cpu < lowest_cpu:
+                                lowest_cpu, candidate = cpu, name
+                        if candidate:
+                            log.info("Triggering scale_down: candidate=%s cpu=%d%%", candidate, lowest_cpu)
+                            fire_webhook("scale_down", pending, node_count, target_node=candidate)
+                        else:
+                            log.info("Scale down: no eligible candidate (all busy, unannotated, or too young)")
+
+            except Exception as exc:
+                log.error("Check loop error: %s", exc, exc_info=True)
+
+            time.sleep(CHECK_INTERVAL)
+
+    if __name__ == "__main__":
+        main()

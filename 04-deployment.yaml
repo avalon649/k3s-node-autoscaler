@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pressure-detector
+  namespace: k3s-autoscaler
+  labels:
+    app: pressure-detector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pressure-detector
+  template:
+    metadata:
+      labels:
+        app: pressure-detector
+    spec:
+      serviceAccountName: pressure-detector
+      containers:
+      - name: detector
+        image: python:3.12-slim
+        command: ["python", "/app/detector.py"]
+        env:
+        - name: N8N_WEBHOOK_URL
+          value: "https://n8n.local.kore-zone.com/webhook/k3s-autoscaler"
+        - name: SCALE_UP_PENDING_THRESHOLD
+          value: "2"
+        - name: SCALE_DOWN_CPU_THRESHOLD
+          value: "20"
+        - name: MIN_AGENT_NODES
+          value: "0"
+        - name: MAX_AGENT_NODES
+          value: "4"
+        - name: CHECK_INTERVAL_SECONDS
+          value: "60"
+        - name: COOLDOWN_SECONDS
+          value: "300"
+        - name: NODE_MIN_AGE_SECONDS
+          value: "600"
+        volumeMounts:
+        - name: app-script
+          mountPath: /app
+      volumes:
+      - name: app-script
+        configMap:
+          name: pressure-detector-script
